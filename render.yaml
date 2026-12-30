@@ -3,5 +3,9 @@ services:
     name: connector-downloader
     env: node
     plan: free
-    buildCommand: pip install -U yt-dlp && ln -sf $(which yt-dlp) ./yt-dlp || true
-    startCommand: export PATH=$HOME/.local/bin:$PATH && node server.mjs
+    buildCommand: curl -fL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux -o yt-dlp && chmod a+rx yt-dlp && ./yt-dlp --version
+    startCommand: node server.mjs
+    healthCheckPath: /health
+    envVars:
+      - key: YT_DLP_PATH
+        value: ./yt-dlp
