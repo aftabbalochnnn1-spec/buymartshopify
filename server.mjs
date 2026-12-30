@@ -6,8 +6,8 @@ const server=http.createServer((req,res)=>{
   const id=(u.searchParams.get('id')||'').replace(/[^A-Za-z0-9_-]/g,''); if(!id){res.writeHead(400);res.end('no id');return}
   const file='/tmp/'+id+'.mp4'; try{fs.unlinkSync(file)}catch{}
   const bin=fs.existsSync('./yt-dlp')?'./yt-dlp':(fs.existsSync('/tmp/yt-dlp')?'/tmp/yt-dlp':'yt-dlp');
-  execFile(bin,['--no-playlist','--js-runtimes','node','--extractor-args','youtube:player_client=android_vr,ios,android,web_safari','-f','18/best[ext=mp4]/best','-o',file,'https://youtube.com/watch?v='+id],{timeout:120000,maxBuffer:10485760},(e,stdout,stderr)=>{
-   if(e||!fs.existsSync(file)){res.writeHead(500,{'Content-Type':'text/plain'});res.end('fail bin='+bin+' '+(e?e.message:'')+' '+(stderr||stdout||'').slice(-2000));return}
+  execFile(bin,['--no-playlist','--js-runtimes','node','--extractor-args','youtube:player_client=android_vr,ios,android,web_safari','-f','18/best[ext=mp4]/best','-o',file,'https://youtube.com/watch?v='+id],{timeout:120000,maxBuffer:10485760},async(e,stdout,stderr)=>{
+   if(e||!fs.existsSync(file)){try{const hosts=['https://pipedapi.kavin.rocks','https://pipedapi.adminforge.de','https://api.piped.yt','https://pipedapi-libre.kavin.rocks'];for(const h of hosts){const r=await fetch(h+'/streams/'+id);if(!r.ok)continue;const j=await r.json();const v=(j.videoStreams||[]).filter(x=>x.mimeType&&x.mimeType.includes('mp4')).sort((a,b)=>(b.bitrate||0)-(a.bitrate||0))[0];if(v&&v.url){const vr=await fetch(v.url);if(vr.ok){res.writeHead(200,{'Content-Type':'video/mp4'});res.end(Buffer.from(await vr.arrayBuffer()));return}}}}catch(err){}res.writeHead(500,{'Content-Type':'text/plain'});res.end('fail '+(stderr||'').slice(-1000));return}
    res.writeHead(200,{'Content-Type':'video/mp4'});fs.createReadStream(file).pipe(res);
   });return}
  res.writeHead(404);res.end('no')});
