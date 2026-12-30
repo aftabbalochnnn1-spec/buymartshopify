@@ -2,14 +2,34 @@ import http from 'http';
 import { execFile } from 'child_process';
 import fs from 'fs';
 import crypto from 'crypto';
+import path from 'path';
 import { Readable } from 'stream';
+import { fileURLToPath } from 'url';
 
 const NL = String.fromCharCode(10);
 const TAB = String.fromCharCode(9);
-const BIN = process.env.YT_DLP_PATH && fs.existsSync(process.env.YT_DLP_PATH)
-  ? process.env.YT_DLP_PATH
-  : (fs.existsSync('./yt-dlp') ? './yt-dlp' : (fs.existsSync('/tmp/yt-dlp') ? '/tmp/yt-dlp' : 'yt-dlp'));
-
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const CANDIDATES = [process.env.YT_DLP_PATH, path.join(HERE, 'yt-dlp'), './yt-dlp', '/tmp/yt-dlp', '/app/yt-dlp'].filter(Boolean);
+let BIN = CANDIDATES.find((p) => { try { return fs.existsSync(p); } catch { return false; } }) || 'yt-dlp';
+let binPromise = null;
+// Some hosts build in one directory and run in another, dropping ./yt-dlp.
+// If the binary is missing at runtime, fetch the standalone build to /tmp.
+function ensureBin() {
+  if (BIN !== 'yt-dlp' && fs.existsSync(BIN)) return Promise.resolve(BIN);
+  if (fs.existsSync('/tmp/yt-dlp')) { BIN = '/tmp/yt-dlp'; return Promise.resolve(BIN); }
+  if (!binPromise) {
+    binPromise = (async () => {
+      const r = await fetch('https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux', { signal: AbortSignal.timeout(60000) });
+      if (!r.ok) throw new Error('yt-dlp download HTTP ' + r.status);
+      const buf = Buffer.from(await r.arrayBuffer());
+      fs.writeFileSync('/tmp/yt-dlp', buf, { mode: 0o755 });
+      BIN = '/tmp/yt-dlp';
+      console.log('downloaded yt-dlp', buf.length, 'bytes');
+      return BIN;
+    })().catch((e) => { binPromise = null; console.error('ensureBin', e.message); return BIN; });
+  }
+  return binPromise;
+}
 function cors(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET,HEAD,OPTIONS');
@@ -22,8 +42,6 @@ function json(res, code, obj) {
   res.writeHead(code, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
   res.end(body);
 }
-// Accept YT_COOKIES as a Netscape cookies.txt, as "name=value; name2=value2",
-// or as JSON. Bad/expired cookies must never poison every attempt (see below).
 function cookieFile() {
   const raw = (process.env.YT_COOKIES || '').trim();
   if (!raw) return null;
@@ -61,16 +79,16 @@ function cookieFile() {
     return null;
   }
 }
-function runYtDlp(args, timeoutMs) {
+async function runYtDlp(args, timeoutMs) {
+  const bin = await ensureBin();
   return new Promise((resolve) => {
     let done = false;
     const finish = (r) => { if (!done) { done = true; resolve(r); } };
     let child;
     try {
-      child = execFile(BIN, args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
+      child = execFile(bin, args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
         (error, stdout, stderr) => finish({ ok: !error, error, stdout: String(stdout || ''), stderr: String(stderr || '') }));
     } catch (e) { finish({ ok: false, error: e, stdout: '', stderr: '' }); return; }
-    // Missing binary used to crash/hang the request as a bare 500.
     child.on('error', (e) => finish({ ok: false, error: e, stdout: '', stderr: e.message }));
   });
 }
@@ -78,8 +96,6 @@ async function tryDownload(id, file) {
   const url = 'https://www.youtube.com/watch?v=' + id;
   const cookies = cookieFile();
   const errors = [];
-  // Alternate cookies on/off and player clients: expired cookies, a bot-check
-  // on one client, or a missing JS runtime must not fail the whole request.
   const attempts = [
     { label: 'cookies:web', cookies: true, client: 'web,mweb,tv', format: '18/best[ext=mp4]/best', ejs: true },
     { label: 'no-cookies:web', cookies: false, client: 'web,mweb,tv', format: '18/best[ext=mp4]/best', ejs: true },
@@ -158,8 +174,8 @@ const server = http.createServer(async (req, res) => {
     const u = new URL(req.url, 'http://x');
     if (req.method === 'OPTIONS') { cors(res); res.writeHead(204); res.end(); return; }
     if (u.pathname === '/' || u.pathname === '/health') {
-      const v = await runYtDlp(['--version'], 10000);
-      json(res, v.ok ? 200 : 503, { ok: v.ok, service: 'connector-downloader', ytDlp: v.stdout.trim() || null, cookiesConfigured: Boolean(process.env.YT_COOKIES) });
+      const v = await runYtDlp(['--version'], 90000);
+      json(res, v.ok ? 200 : 503, { ok: v.ok, service: 'connector-downloader', ytDlp: v.stdout.trim() || null, bin: BIN, cwd: process.cwd(), cookiesConfigured: Boolean(process.env.YT_COOKIES), error: v.ok ? null : (v.stderr || v.error?.message || '').slice(0, 300) });
       return;
     }
     if (u.pathname !== '/download' && u.pathname !== '/api/download') { json(res, 404, { error: 'not found' }); return; }
@@ -169,7 +185,6 @@ const server = http.createServer(async (req, res) => {
       if (m) id = m[1];
     }
     if (!id) { json(res, 400, { error: 'missing id' }); return; }
-    // Unique file per request: concurrent downloads of the same id used to delete each other.
     const file = '/tmp/' + id + '-' + crypto.randomUUID() + '.mp4';
     const result = await tryDownload(id, file);
     if (result.ok) {
@@ -188,7 +203,6 @@ const server = http.createServer(async (req, res) => {
     }
     try { fs.unlinkSync(file); } catch {}
     if (await fallback(id, res)) return;
-    // Upstream failure is a 502 with a reason, not an opaque 500.
     json(res, 502, { error: 'download failed', id, attempts: result.errors });
   } catch (e) {
     console.error(e);
